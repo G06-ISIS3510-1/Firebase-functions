@@ -1,5 +1,6 @@
 import * as admin from "firebase-admin";
 import { defineSecret, defineString } from "firebase-functions/params";
+import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import { onRequest } from "firebase-functions/v2/https";
 import { MercadoPagoConfig, Payment, Preference } from "mercadopago";
 
@@ -199,5 +200,83 @@ export const getPaymentStatus = onRequest(
       console.error("getPaymentStatus error:", error);
       res.status(500).json({ error: "Failed to get payment status" });
     }
+  }
+);
+
+export const syncUserLoginHoursAnalytics = onDocumentWritten(
+  {
+    document: "users/{uid}/engagement/summary",
+    region: REGION,
+  },
+  async (event) => {
+    const uid = event.params.uid;
+    const afterSnapshot = event.data?.after;
+
+    if (!afterSnapshot?.exists) {
+      const deletions: Array<Promise<unknown>> = [];
+
+      for (let hour = 0; hour < 24; hour++) {
+        deletions.push(
+          db
+            .collection("analytics_user_login_hours")
+            .doc(`${uid}_${hour}`)
+            .delete()
+            .catch(() => null)
+        );
+      }
+
+      await Promise.all(deletions);
+      return;
+    }
+
+    const summary = afterSnapshot.data() ?? {};
+    const userSnap = await db.collection("users").doc(uid).get();
+    const userData = userSnap.data() ?? {};
+
+    const hourCounts =
+      (summary.hourCounts as Record<string, unknown> | undefined) ?? {};
+    const preferredHour =
+      typeof summary.preferredHour === "number" ? summary.preferredHour : null;
+    const rollingWindowDays =
+      typeof summary.rollingWindowDays === "number" ?
+        summary.rollingWindowDays :
+        30;
+
+    const writes: Array<Promise<FirebaseFirestore.WriteResult>> = [];
+
+    for (let hour = 0; hour < 24; hour++) {
+      const rawConnections = hourCounts[String(hour)];
+      const connections =
+        typeof rawConnections === "number" ? rawConnections : 0;
+
+      writes.push(
+        db
+          .collection("analytics_user_login_hours")
+          .doc(`${uid}_${hour}`)
+          .set(
+            {
+              userId: uid,
+              fullName:
+                typeof userData.fullName === "string" &&
+                  userData.fullName.trim().length > 0 ?
+                  userData.fullName :
+                  `User ${uid.substring(0, 6)}`,
+              email: typeof userData.email === "string" ? userData.email : "",
+              role:
+                typeof userData.role === "string" ?
+                  userData.role :
+                  "passenger",
+              hour,
+              connections,
+              preferredHour,
+              rollingWindowDays,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          )
+      );
+    }
+
+    await Promise.all(writes);
   }
 );
